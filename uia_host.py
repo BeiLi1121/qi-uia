@@ -205,9 +205,8 @@ def cmd_wins():
 
 
 def cmd_tree(spec, interactive_only, keep_noise, limit):
-    t = find_target(spec)
+    t = target_window(spec)
     if t is None:
-        print(f'NOT_FOUND {spec}')
         return 2
     t0 = time.time()
     nodes = walk(t, interactive_only=interactive_only, keep_noise=keep_noise, limit=limit)
@@ -270,9 +269,8 @@ def fingerprint(t, limit=800, include_self=False):
 
 
 def cmd_snap(spec):
-    t = find_target(spec)
+    t = target_window(spec)
     if t is None:
-        print(f'NOT_FOUND {spec}')
         return 2
     fp = fingerprint(t)
     print(f'# snapshot nodes={len(fp)}')
@@ -289,6 +287,8 @@ def locate(t, name, exact=False, aid=None, quiet=False):
     nodes = walk(t, keep_noise=True, limit=3000, with_patterns=False)
     for n in nodes:
         n['pat'] = []
+    if not (aid or name):
+        return None, None
     if aid:
         ah = [n for n in nodes if (n['aid'] or '').lower() == aid.lower()]
         if ah:
@@ -300,8 +300,6 @@ def locate(t, name, exact=False, aid=None, quiet=False):
             return ah[0]['ctl'], info(ah[0]['ctl'])
         if not name:
             return None, None
-    if not name:
-        return None, None
     hits = []
     for n in nodes:
         nm = n['name']
@@ -356,45 +354,70 @@ def wait_change(t, ctl, before, fast, timeout=0.7):
         time.sleep(0.05)
 
 
-def cmd_act(spec, name, exact, force, aid=None, wait_ms=0, fast=False):
+def target_window(spec):
+    """Window only; callers that need a control go through target().
+    An empty spec means the caller passed no argument -- never match it against
+    every window."""
+    if not spec:
+        print('NEED_SPEC  hwnd:<id> / <title> / <substring>')
+        return None
     t = find_target(spec)
     if t is None:
         print(f'NOT_FOUND {spec}')
-        return 2
-    ctl, inf = wait_locate(t, name, exact, aid, wait_ms)
+    return t
+
+
+def target(spec, name, exact=False, aid=None, wait_ms=None):
+    """Window -> control in one place, so both failure messages exist once.
+    wait_ms=None means look once."""
+    t = target_window(spec)
+    if t is None:
+        return None, 2
+    if wait_ms is None:
+        ctl, inf = locate(t, name, exact, aid)
+    else:
+        ctl, inf = wait_locate(t, name, exact, aid, wait_ms)
     if ctl is None:
         print(f'NO_CONTROL name={name!r} aid={aid!r}')
-        return 3
+        return None, 3
+    return (t, ctl, inf), 0
+
+
+# Patterns to try in order; --force skips them and clicks instead.
+ACTIONS = (
+    ('invoke', 'GetInvokePattern', 'Invoke'),
+    ('select', 'GetSelectionItemPattern', 'Select'),
+    ('toggle', 'GetTogglePattern', 'Toggle'),
+)
+
+
+def fire_action(ctl, force):
+    """Try each pattern, fall back to a plain click. One table, one try."""
+    for label, getter, verb in () if force else ACTIONS:
+        try:
+            p = getattr(ctl, getter)()
+            if p is not None:
+                getattr(p, verb)()
+                return label
+        except Exception as e:
+            print(f'{label} failed:', type(e).__name__, str(e)[:80])
+    try:
+        ctl.Click(simulateMove=False)
+        return 'click'
+    except Exception as e:
+        print('click failed:', type(e).__name__, str(e)[:80])
+    return None
+
+
+def cmd_act(spec, name, exact, force, aid=None, wait_ms=0, fast=False):
+    hit, rc = target(spec, name, exact, aid, wait_ms)
+    if rc:
+        return rc
+    t, ctl, inf = hit
     print('target:', json.dumps({k: inf[k] for k in ('type', 'name', 'aid', 'pat', 'rect')},
                                 ensure_ascii=False))
     before = fingerprint(ctl, limit=250, include_self=True) if fast else fingerprint(t)
-    done = None
-    try:
-        p = ctl.GetInvokePattern()
-        if p is not None:
-            p.Invoke(); done = 'invoke'
-    except Exception as e:
-        print('invoke failed:', type(e).__name__, str(e)[:80])
-    if done is None and not force:
-        try:
-            p = ctl.GetSelectionItemPattern()
-            if p is not None:
-                p.Select(); done = 'select'
-        except Exception as e:
-            print('select failed:', type(e).__name__, str(e)[:80])
-    if done is None and not force:
-        try:
-            p = ctl.GetTogglePattern()
-            if p is not None:
-                p.Toggle(); done = 'toggle'
-        except Exception as e:
-            print('toggle failed:', type(e).__name__, str(e)[:80])
-    if done is None:
-        try:
-            ctl.Click(simulateMove=False)
-            done = 'click'
-        except Exception as e:
-            print('click failed:', type(e).__name__, str(e)[:80])
+    done = fire_action(ctl, force)
     if done is None:
         print('ACTION_FAILED')
         return 4
@@ -420,14 +443,10 @@ def cmd_act(spec, name, exact, force, aid=None, wait_ms=0, fast=False):
 
 
 def cmd_set(spec, name, text, exact, aid=None, wait_ms=0):
-    t = find_target(spec)
-    if t is None:
-        print(f'NOT_FOUND {spec}')
-        return 2
-    ctl, inf = wait_locate(t, name, exact, aid, wait_ms)
-    if ctl is None:
-        print(f'NO_CONTROL name={name!r} aid={aid!r}')
-        return 3
+    hit, rc = target(spec, name, exact, aid, wait_ms)
+    if rc:
+        return rc
+    t, ctl, inf = hit
     try:
         p = ctl.GetValuePattern()
         if p is None:
@@ -449,14 +468,10 @@ def cmd_set(spec, name, text, exact, aid=None, wait_ms=0):
 
 
 def cmd_probe(spec, name, aid=None):
-    t = find_target(spec)
-    if t is None:
-        print(f'NOT_FOUND {spec}')
-        return 2
-    ctl, inf = locate(t, name, exact=False, aid=aid)
-    if ctl is None:
-        print(f'NO_CONTROL name={name!r} aid={aid!r}')
-        return 3
+    hit, rc = target(spec, name, aid=aid)
+    if rc:
+        return rc
+    t, ctl, inf = hit
     print(json.dumps(inf, ensure_ascii=False, indent=1))
     return 0
 
@@ -471,7 +486,7 @@ def main():
     ap.add_argument('--read-text', action='store_true',
                     help='allow document / input-box body text to be read out (a length is reported by default)')
     ap.add_argument('--exact', action='store_true')
-    ap.add_argument('--force', action='store_true', help='skip invoke/select and click directly')
+    ap.add_argument('--force', action='store_true', help='skip invoke/select/toggle and click directly (physical click)')
     ap.add_argument('--aid', default=None,
                     help='locate precisely by AutomationId (recommended: several same-named controls no longer resolve to the first one)')
     ap.add_argument('--wait', type=int, default=0,
@@ -483,24 +498,19 @@ def main():
     global READ_TEXT
     READ_TEXT = a.read_text
 
-    if a.cmd == 'wins':
-        return cmd_wins()
-    if a.cmd == 'tree':
-        return cmd_tree(a.args[0], a.interactive, a.all, a.limit)
-    if a.cmd == 'snap':
-        return cmd_snap(a.args[0])
-    if a.cmd == 'act':
-        nm = a.args[1] if len(a.args) > 1 else ''
-        return cmd_act(a.args[0], nm, a.exact, a.force, a.aid, a.wait, a.fast)
-    if a.cmd == 'set':
-        nm = a.args[1] if len(a.args) > 1 else ''
-        tx = a.args[2] if len(a.args) > 2 else ''
-        return cmd_set(a.args[0], nm, tx, a.exact, a.aid, a.wait)
-    if a.cmd == 'probe':
-        nm = a.args[1] if len(a.args) > 1 else ''
-        return cmd_probe(a.args[0], nm, a.aid)
-    print('unknown cmd', a.cmd)
-    return 1
+    spec, name, text = (list(a.args) + ['', '', ''])[:3]
+    handlers = {
+        'wins': lambda: cmd_wins(),
+        'tree': lambda: cmd_tree(spec, a.interactive, a.all, a.limit),
+        'snap': lambda: cmd_snap(spec),
+        'act': lambda: cmd_act(spec, name, a.exact, a.force, a.aid, a.wait, a.fast),
+        'set': lambda: cmd_set(spec, name, text, a.exact, a.aid, a.wait),
+        'probe': lambda: cmd_probe(spec, name, a.aid),
+    }
+    if a.cmd not in handlers:
+        print('unknown cmd', a.cmd)
+        return 1
+    return handlers[a.cmd]()
 
 
 if __name__ == '__main__':
