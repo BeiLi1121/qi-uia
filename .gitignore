@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# uiautomation writes a log file next to the process by default; it can contain
+# window titles and control text. Never commit it.
+AutomationLog.txt
+@AutomationLog.txt
+
+# Dumps people generate while exploring. Window content ends up in these.
+uia_tree.json
+*.dump.json
+snap-*.json
+
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
